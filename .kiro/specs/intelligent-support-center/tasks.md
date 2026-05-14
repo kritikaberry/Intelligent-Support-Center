@@ -1,0 +1,353 @@
+# Implementation Plan: Intelligent Support Center
+
+## Overview
+
+This plan implements the Intelligent Support Center in TypeScript, following the event-driven architecture defined in the design document. Tasks are ordered to build incrementally: infrastructure first, then core processing pipeline (ingestion → triage → routing), then monitoring and analytics layers, and finally the frontend dashboard. Property-based tests using fast-check are placed close to the implementation tasks they validate.
+
+## Tasks
+
+- [ ] 1. Project setup and core type definitions
+  - Initialize TypeScript project with `tsconfig.json`, `package.json`, and directory structure (`src/`, `tests/`, `db/`, `docker/`)
+  - Install core dependencies: `typescript`, `fast-check`, `jest`, `ts-jest`, `pg`, `ioredis`, `amqplib`, `express`, `ws`
+  - Define all core TypeScript interfaces and types from the design: `Ticket`, `TicketEvent`, `SupportCommunication`, `TriageResult`, `Assignment`, `SupportTeamMember`, `RealTimeMetrics`, `TrendDataPoint`, `FeatureLaunch`, `QuestionTopic`, `BugReport`, `Notification`
+  - Define all service interfaces: `TicketCreationService`, `TriageEngine`, `RoutingEngine`, `DashboardService`, `NotificationService`
+  - Define all enum types: `TicketCategory`, ticket status, urgency level, priority, sentiment category
+  - _Requirements: 1.1–1.6, 2.1–2.4, 3.1–3.5, 4.1–4.6, 5.1–5.6_
+
+- [ ] 2. Database schema and infrastructure setup
+  - [ ] 2.1 Write PostgreSQL migration scripts for all tables: `tickets`, `ticket_events`, `trend_data`, `feature_launches`, `question_topics`, `bug_reports`, `support_team_members`
+    - Include all indexes defined in the design (status, priority, category, region, assignedTo, createdAt, slaDeadline, full-text search on subject/description)
+    - Add composite primary keys and foreign key constraints
+    - _Requirements: 1.5, 1.6, 2.4, 3.5_
+  - [ ] 2.2 Create Docker Compose file for local development and testing
+    - PostgreSQL service with TimescaleDB extension
+    - Redis service for caching
+    - RabbitMQ service for message queue
+    - _Requirements: 1.1, 1.2_
+  - [ ] 2.3 Implement `DatabaseClient` wrapper with connection pooling, transaction support, and retry logic (exponential backoff: 1s, 2s, 4s, max 3 retries)
+    - _Requirements: 1.5, 1.6_
+  - [ ] 2.4 Implement `CacheClient` wrapper for Redis with get/set/invalidate operations and error handling (cache failures must not block critical path)
+    - _Requirements: 7.1, 7.4, 9.1_
+  - [ ] 2.5 Implement `MessageQueueClient` wrapper for RabbitMQ with publish/subscribe, dead-letter queue support, and retry logic
+    - _Requirements: 5.5, 15.1–15.6_
+
+- [ ] 3. Communication ingestion layer
+  - [ ] 3.1 Implement `EmailReceiver` that polls or receives webhook events from an email provider, extracts raw email data, and forwards to `CommunicationParser`
+    - Handle missing or malformed fields by logging and creating a partial record flagged for review
+    - _Requirements: 1.1_
+  - [ ] 3.2 Implement `CallReceiver` that integrates with a call transcription API, extracts transcript and metadata, and forwards to `CommunicationParser`
+    - _Requirements: 1.2_
+  - [ ] 3.3 Implement `CommunicationParser` that normalizes raw email/call data into a `SupportCommunication` object
+    - Extract `customerEmail`, `customerName`, `subject`, `content`, `source`, `timestamp`, and `metadata`
+    - Validate required fields; assign defaults and flag for review when fields are missing
+    - _Requirements: 1.3, 1.4_
+  - [ ]* 3.4 Write property test for communication data extraction completeness
+    - **Property 1: Communication Data Extraction Completeness**
+    - **Validates: Requirements 1.3, 1.4**
+
+- [ ] 4. Ticket creation service
+  - [ ] 4.1 Implement `TicketCreationService.createTicket` that accepts a `SupportCommunication`, generates a unique ticket ID (UUID v4), records `createdAt` timestamp, and persists the initial ticket record to the database
+    - _Requirements: 1.3, 1.4, 1.5, 1.6_
+  - [ ]* 4.2 Write property test for unique ticket identifier generation
+    - **Property 2: Unique Ticket Identifier Generation**
+    - **Validates: Requirements 1.5**
+  - [ ]* 4.3 Write property test for ticket creation timestamp invariant
+    - **Property 3: Ticket Creation Timestamp Invariant**
+    - **Validates: Requirements 1.6**
+
+- [ ] 5. Checkpoint — Ensure all tests pass
+  - Ensure all tests pass, ask the user if questions arise.
+
+- [ ] 6. Sentiment analyzer
+  - [ ] 6.1 Implement `SentimentAnalyzer` as a pure function that accepts ticket content and returns a `sentimentScore` in [-1.0, 1.0] and a `sentimentCategory` (Positive / Neutral / Negative)
+    - Use keyword-based NLP as the initial implementation; design the interface to allow swapping in an ML model
+    - On analysis failure (empty content, service error), return score 0.0 and category Neutral; log a warning
+    - _Requirements: 2.1, 2.2, 2.3, 2.4_
+  - [ ]* 6.2 Write property test for sentiment score range validity
+    - **Property 4: Sentiment Score Range Validity**
+    - **Validates: Requirements 2.1**
+  - [ ]* 6.3 Write property test for sentiment classification completeness
+    - **Property 5: Sentiment Classification Completeness**
+    - **Validates: Requirements 2.2**
+  - [ ]* 6.4 Write property test for negative sentiment flagging
+    - **Property 6: Negative Sentiment Flagging**
+    - **Validates: Requirements 2.3**
+
+- [ ] 7. Urgency detector
+  - [ ] 7.1 Implement `UrgencyDetector` as a pure function that accepts ticket content and returns an `urgencyLevel` (Low / Medium / High / Critical)
+    - Identify explicit urgency keywords and implicit context signals
+    - On detection failure, return Medium urgency and log a warning
+    - _Requirements: 3.1, 3.2_
+  - [ ]* 7.2 Write property test for urgency level classification validity
+    - **Property 7: Urgency Level Classification Validity**
+    - **Validates: Requirements 3.1, 3.2**
+
+- [ ] 8. Triage engine
+  - [ ] 8.1 Implement `TriageEngine.triageTicket` that orchestrates `SentimentAnalyzer` and `UrgencyDetector`, then applies priority rules (Critical → P1, High → P2, combined sentiment+urgency for P3/P4), category classification from keywords, and region assignment from customer data
+    - All logic must be pure functions; enforce 10-second triage SLA via timeout wrapper
+    - On category classification failure, assign "Other" and flag for manual review
+    - On region assignment failure, assign "Global" and flag for review
+    - _Requirements: 4.1–4.6, 2.3, 3.3, 3.4_
+  - [ ]* 8.2 Write property test for urgency-to-priority mapping consistency
+    - **Property 8: Urgency-to-Priority Mapping Consistency**
+    - **Validates: Requirements 3.3, 3.4**
+  - [ ]* 8.3 Write property test for triage data persistence round-trip
+    - **Property 9: Triage Data Persistence Round-Trip**
+    - **Validates: Requirements 2.4, 3.5**
+  - [ ]* 8.4 Write property test for priority calculation from sentiment and urgency
+    - **Property 10: Priority Calculation from Sentiment and Urgency**
+    - **Validates: Requirements 4.4**
+  - [ ]* 8.5 Write property test for category assignment consistency
+    - **Property 11: Category Assignment Consistency**
+    - **Validates: Requirements 4.5**
+  - [ ]* 8.6 Write property test for region assignment consistency
+    - **Property 12: Region Assignment Consistency**
+    - **Validates: Requirements 4.6**
+
+- [ ] 9. Checkpoint — Ensure all tests pass
+  - Ensure all tests pass, ask the user if questions arise.
+
+- [ ] 10. Routing engine
+  - [ ] 10.1 Implement `RoutingEngine.assignTicket` that queries available `SupportTeamMember` records, filters by expertise matching ticket category and region matching ticket region, then selects the member with the lowest current workload
+    - Enforce 15-second routing SLA via timeout wrapper
+    - On no available member, add ticket to overflow queue and alert support manager
+    - On assigned member unavailable, reassign to next best match
+    - _Requirements: 5.1–5.4, 5.6_
+  - [ ] 10.2 Implement workload tracking: increment `currentWorkload` on assignment, decrement on ticket closure; persist changes to database
+    - _Requirements: 5.4_
+  - [ ]* 10.3 Write property test for routing expertise matching
+    - **Property 13: Routing Expertise Matching**
+    - **Validates: Requirements 5.2**
+  - [ ]* 10.4 Write property test for routing region matching
+    - **Property 14: Routing Region Matching**
+    - **Validates: Requirements 5.3**
+  - [ ]* 10.5 Write property test for routing load balancing
+    - **Property 15: Routing Load Balancing**
+    - **Validates: Requirements 5.4**
+  - [ ]* 10.6 Write property test for assignment timestamp invariant
+    - **Property 16: Assignment Timestamp Invariant**
+    - **Validates: Requirements 5.6**
+
+- [ ] 11. SLA tracking and ticket status management
+  - [ ] 11.1 Implement SLA deadline calculation: given a ticket priority, compute `slaDeadline` as `createdAt` plus the priority-specific SLA duration (P1: 1h, P2: 4h, P3: 8h, P4: 24h — configurable via environment variables)
+    - Persist `slaDeadline` on ticket creation
+    - _Requirements: 6.1_
+  - [ ] 11.2 Implement elapsed time tracking: calculate `responseTime` (createdAt → first response) and `resolutionTime` (createdAt → closedAt); persist on ticket closure
+    - _Requirements: 6.2_
+  - [ ] 11.3 Implement SLA compliance determination: on ticket closure, set `slaMet = (closedAt <= slaDeadline)`; persist with ticket
+    - _Requirements: 6.3_
+  - [ ] 11.4 Implement ticket status state machine: `active` → `pending_reply` (on support response) → `active` (on customer reply) → `closed`; persist each transition as a `TicketEvent`
+    - _Requirements: 8.1, 8.4_
+  - [ ] 11.5 Implement staleness detection: a scheduled job (runs every 5 minutes) marks tickets as `stale` when no response within 24h of creation or no response within 48h of last customer reply; publishes a `marked_stale` event
+    - _Requirements: 7.2, 7.3_
+  - [ ] 11.6 Implement follow-up flagging: flag `pending_reply` tickets where more than 72 hours have elapsed since last response
+    - _Requirements: 8.5_
+  - [ ]* 11.7 Write property test for SLA deadline calculation correctness
+    - **Property 17: SLA Deadline Calculation Correctness**
+    - **Validates: Requirements 6.1**
+  - [ ]* 11.8 Write property test for elapsed time calculation correctness
+    - **Property 18: Elapsed Time Calculation Correctness**
+    - **Validates: Requirements 6.2**
+  - [ ]* 11.9 Write property test for SLA compliance determination
+    - **Property 19: SLA Compliance Determination**
+    - **Validates: Requirements 6.3**
+  - [ ]* 11.10 Write property test for SLA compliance percentage calculation
+    - **Property 20: SLA Compliance Percentage Calculation**
+    - **Validates: Requirements 6.4, 6.5, 6.6**
+  - [ ]* 11.11 Write property test for ticket status counting accuracy
+    - **Property 21: Ticket Status Counting Accuracy**
+    - **Validates: Requirements 7.1, 7.4, 8.2, 9.2**
+  - [ ]* 11.12 Write property test for staleness detection correctness
+    - **Property 22: Staleness Detection Correctness**
+    - **Validates: Requirements 7.2, 7.3**
+  - [ ]* 11.13 Write property test for stale ticket list filtering
+    - **Property 23: Stale Ticket List Filtering**
+    - **Validates: Requirements 7.5**
+  - [ ]* 11.14 Write property test for ticket status transition correctness
+    - **Property 24: Ticket Status Transition Correctness**
+    - **Validates: Requirements 8.1, 8.4**
+  - [ ]* 11.15 Write property test for pending reply list with elapsed time
+    - **Property 25: Pending Reply List with Elapsed Time**
+    - **Validates: Requirements 8.3**
+  - [ ]* 11.16 Write property test for follow-up flagging logic
+    - **Property 26: Follow-Up Flagging Logic**
+    - **Validates: Requirements 8.5**
+
+- [ ] 12. Checkpoint — Ensure all tests pass
+  - Ensure all tests pass, ask the user if questions arise.
+
+- [ ] 13. KPI dashboard API — real-time metrics
+  - [ ] 13.1 Implement `DashboardService.getRealTimeMetrics` that reads active/stale/pending-reply counts from Redis cache, and SLA compliance percentages (day/week/month), average response time, average resolution time, and ticket distributions (by priority, category, region) from the database
+    - Cache results with a 60-second TTL; invalidate on ticket state changes
+    - _Requirements: 7.1, 7.4, 8.2, 9.1–9.7_
+  - [ ] 13.2 Implement REST API endpoint `GET /api/metrics/realtime` that returns `RealTimeMetrics`; add WebSocket channel `/ws/metrics` that pushes updates every 60 seconds
+    - _Requirements: 9.1_
+  - [ ]* 13.3 Write property test for average time calculation correctness
+    - **Property 27: Average Time Calculation Correctness**
+    - **Validates: Requirements 9.3, 9.4**
+  - [ ]* 13.4 Write property test for ticket distribution by dimension
+    - **Property 28: Ticket Distribution by Dimension**
+    - **Validates: Requirements 9.5, 9.6, 9.7**
+
+- [ ] 14. Ticket volume trend analysis
+  - [ ] 14.1 Implement `TrendAggregationService` that aggregates ticket counts into `TrendDataPoint` records at daily and weekly granularity; persist to `trend_data` table; run as a scheduled job (every hour)
+    - _Requirements: 10.1, 10.2_
+  - [ ] 14.2 Implement spike detection: for each day, compare volume to the previous 7-day average; flag as `Ticket_Spike` when volume exceeds average by more than 50%; persist spike metadata
+    - _Requirements: 10.3, 10.4_
+  - [ ] 14.3 Implement `DashboardService.getTicketVolumeTrend` with optional `category` and `region` filter parameters; query `trend_data` table and return filtered results
+    - _Requirements: 10.5, 10.6_
+  - [ ] 14.4 Implement REST API endpoints: `GET /api/trends/volume` (with query params for granularity, category, region, date range)
+    - _Requirements: 10.1–10.6_
+  - [ ]* 14.5 Write property test for time-series volume aggregation
+    - **Property 29: Time-Series Volume Aggregation**
+    - **Validates: Requirements 10.1, 10.2**
+  - [ ]* 14.6 Write property test for ticket spike detection
+    - **Property 30: Ticket Spike Detection**
+    - **Validates: Requirements 10.3**
+  - [ ]* 14.7 Write property test for filtered volume calculation
+    - **Property 31: Filtered Volume Calculation**
+    - **Validates: Requirements 10.5, 10.6, 12.5**
+
+- [ ] 15. Feature launch correlation
+  - [ ] 15.1 Implement `FeatureLaunchService` with CRUD operations for `FeatureLaunch` records; persist to `feature_launches` table
+    - _Requirements: 11.1_
+  - [ ] 15.2 Implement post-launch analysis: for each feature launch, calculate ticket volume in the 7 days before and after the launch date; compute percentage change; identify top 5 categories in the post-launch window
+    - _Requirements: 11.2, 11.3, 11.4_
+  - [ ] 15.3 Implement REST API endpoints: `GET /api/launches` and `GET /api/launches/:id/impact`; include launch markers in the volume trend response
+    - _Requirements: 11.1–11.4_
+  - [ ]* 15.4 Write property test for post-launch volume change calculation
+    - **Property 32: Post-Launch Volume Change Calculation**
+    - **Validates: Requirements 11.2**
+  - [ ]* 15.5 Write property test for percentage change calculation
+    - **Property 33: Percentage Change Calculation**
+    - **Validates: Requirements 11.3**
+  - [ ]* 15.6 Write property test for top-N ranking correctness
+    - **Property 34: Top-N Ranking Correctness**
+    - **Validates: Requirements 11.4, 12.2, 12.3, 13.2**
+
+- [ ] 16. Checkpoint — Ensure all tests pass
+  - Ensure all tests pass, ask the user if questions arise.
+
+- [ ] 17. Question topic and frequency analysis
+  - [ ] 17.1 Implement `TopicExtractor` as a pure function that extracts question topics from ticket content using keyword and phrase analysis; return a consistent set of topics for the same input
+    - _Requirements: 12.1_
+  - [ ] 17.2 Implement `QuestionTopicService` that aggregates topic frequencies across tickets; update `question_topics` table on each new ticket; flag topics as trending when frequency exceeds 20 tickets in 7 days
+    - _Requirements: 12.4, 12.6_
+  - [ ] 17.3 Implement `DashboardService.getQuestionTopics` with `period` (week/month) and optional `category` filter; return top 10 topics with frequency counts
+    - _Requirements: 12.2, 12.3, 12.5_
+  - [ ] 17.4 Implement REST API endpoint `GET /api/topics` with query params for period and category
+    - _Requirements: 12.2–12.6_
+  - [ ]* 17.5 Write property test for topic extraction consistency
+    - **Property 35: Topic Extraction Consistency**
+    - **Validates: Requirements 12.1**
+  - [ ]* 17.6 Write property test for frequency counting accuracy
+    - **Property 36: Frequency Counting Accuracy**
+    - **Validates: Requirements 12.4, 13.3**
+  - [ ]* 17.7 Write property test for trending topic detection
+    - **Property 37: Trending Topic Detection**
+    - **Validates: Requirements 12.6**
+
+- [ ] 18. Bug and friction point identification
+  - [ ] 18.1 Implement `BugExtractor` as a pure function that, for tickets categorized as Bug, extracts `bugDescription` and `affectedFeature` from ticket content
+    - _Requirements: 13.1_
+  - [ ] 18.2 Implement `BugTrackingService` that aggregates bug frequencies; update `bug_reports` table on each new Bug ticket; flag bugs as critical when reported in more than 10 tickets within 7 days
+    - _Requirements: 13.3, 13.4_
+  - [ ] 18.3 Implement friction score calculation: for each product feature, compute a score based on ticket volume and average `sentimentScore` for that feature's tickets; persist to `bug_reports` or a dedicated `friction_scores` table
+    - _Requirements: 13.6_
+  - [ ] 18.4 Implement `DashboardService.getBugFrequency` returning top 10 bugs by frequency with ticket counts; implement negative sentiment grouping by category
+    - _Requirements: 13.2, 13.5_
+  - [ ] 18.5 Implement REST API endpoints: `GET /api/bugs` and `GET /api/friction`
+    - _Requirements: 13.1–13.6_
+  - [ ]* 18.6 Write property test for bug information extraction
+    - **Property 38: Bug Information Extraction**
+    - **Validates: Requirements 13.1**
+  - [ ]* 18.7 Write property test for critical bug detection
+    - **Property 39: Critical Bug Detection**
+    - **Validates: Requirements 13.4**
+  - [ ]* 18.8 Write property test for negative sentiment grouping
+    - **Property 40: Negative Sentiment Grouping**
+    - **Validates: Requirements 13.5**
+  - [ ]* 18.9 Write property test for friction score calculation
+    - **Property 41: Friction Score Calculation**
+    - **Validates: Requirements 13.6**
+
+- [ ] 19. Checkpoint — Ensure all tests pass
+  - Ensure all tests pass, ask the user if questions arise.
+
+- [ ] 20. CSV data export service
+  - [ ] 20.1 Implement `ExportService.exportTrendData` that accepts `ExportParams` (type: volume/topics/bugs, date range, filters) and generates a CSV file with all required fields (timestamps, categories, metrics); enforce 10-second export SLA via timeout
+    - _Requirements: 14.1–14.5_
+  - [ ] 20.2 Implement REST API endpoints: `GET /api/export/volume`, `GET /api/export/topics`, `GET /api/export/bugs`; stream CSV response with appropriate `Content-Disposition` header
+    - _Requirements: 14.1–14.3_
+  - [ ]* 20.3 Write property test for CSV export field completeness
+    - **Property 42: CSV Export Field Completeness**
+    - **Validates: Requirements 14.5**
+
+- [ ] 21. Notification service
+  - [ ] 21.1 Implement `NotificationService.sendNotification` that publishes a `Notification` message to the RabbitMQ queue; include recipient, type, ticketId, channels, and priority
+    - _Requirements: 15.1–15.4_
+  - [ ] 21.2 Implement notification consumer worker that reads from the queue and dispatches to email channel (via email provider API, within 30 seconds) and in-app channel (via WebSocket push, within 5 seconds)
+    - Implement retry logic: up to 3 attempts with exponential backoff; move to dead-letter queue after 3 failures; alert support manager on DLQ items
+    - _Requirements: 15.5, 15.6_
+  - [ ] 21.3 Wire notification triggers: publish notifications on `ticket_assigned` (Requirement 5.5), `marked_stale` (Requirement 7.6), `customer_replied` (Requirement 15.3), and `priority_escalated` (Requirement 15.4) events
+    - _Requirements: 5.5, 7.6, 15.1–15.4_
+
+- [ ] 22. Checkpoint — Ensure all tests pass
+  - Ensure all tests pass, ask the user if questions arise.
+
+- [ ] 23. Frontend dashboard UI
+  - [ ] 23.1 Set up frontend project (React + TypeScript) with routing, API client, and WebSocket connection to the backend
+    - _Requirements: 9.1_
+  - [ ] 23.2 Implement KPI summary panel: display active ticket count, stale ticket count, pending reply count, SLA compliance (day/week/month), average response time, average resolution time; auto-refresh every 60 seconds via WebSocket
+    - _Requirements: 7.1, 7.4, 8.2, 9.1–9.4, 6.4–6.6_
+  - [ ] 23.3 Implement ticket distribution charts: bar or pie charts for tickets by priority, category, and region
+    - _Requirements: 9.5, 9.6, 9.7_
+  - [ ] 23.4 Implement stale tickets list view: table showing stale tickets with assigned support member and elapsed time
+    - _Requirements: 7.5_
+  - [ ] 23.5 Implement pending reply list view: table showing pending-reply tickets with time since last response and follow-up flag indicator
+    - _Requirements: 8.3, 8.5_
+  - [ ] 23.6 Implement ticket volume trend chart: time-series line chart for daily (30 days) and weekly (12 weeks) views; highlight spike periods; overlay feature launch markers; support category and region filters
+    - _Requirements: 10.1–10.6, 10.4, 11.1_
+  - [ ] 23.7 Implement feature launch correlation panel: list launches with percentage volume change and top 5 post-launch categories
+    - _Requirements: 11.2–11.4_
+  - [ ] 23.8 Implement question topics panel: top 10 topics for current week and month with frequency counts; category filter; trending badge for flagged topics
+    - _Requirements: 12.2–12.6_
+  - [ ] 23.9 Implement bug frequency panel: top 10 bugs with ticket counts; critical bug badge; negative sentiment grouped by category; friction score per feature
+    - _Requirements: 13.2–13.6_
+  - [ ] 23.10 Implement export buttons for volume, topics, and bug data; trigger CSV download via the export API endpoints
+    - _Requirements: 14.1–14.3_
+  - [ ] 23.11 Implement in-app notification display: real-time notification toasts and notification inbox fed by WebSocket; show ticket assignment, stale, customer reply, and escalation events
+    - _Requirements: 15.6_
+
+- [ ] 24. Integration and end-to-end tests
+  - [ ]* 24.1 Write integration tests for the full ticket creation pipeline: mock email/call receiver → parser → triage engine → routing engine → database; verify ticket created within 30 seconds
+    - _Requirements: 1.1, 1.2_
+  - [ ]* 24.2 Write integration tests for triage and routing timing: verify triage completes within 10 seconds and routing within 15 seconds under normal load
+    - _Requirements: 4.1–4.3, 5.1_
+  - [ ]* 24.3 Write integration tests for notification delivery: verify notifications published to queue and consumed for all trigger events (assigned, stale, customer reply, escalated)
+    - _Requirements: 5.5, 7.6, 15.1–15.4_
+  - [ ]* 24.4 Write integration tests for database operations: ticket CRUD, transaction rollback, concurrent access, and query performance with large datasets
+    - _Requirements: 1.5, 1.6, 2.4, 3.5_
+  - [ ]* 24.5 Write integration tests for cache operations: cache invalidation on ticket updates, cache miss fallback to database, cache consistency
+    - _Requirements: 7.1, 7.4, 9.1_
+  - [ ]* 24.6 Write integration tests for CSV export: verify all three export types complete within 10 seconds and include all required fields
+    - _Requirements: 14.4, 14.5_
+  - [ ]* 24.7 Write end-to-end test for the happy path: email received → ticket created → triaged → routed → support responds → customer replies → ticket closed within SLA
+    - _Requirements: 1.1–1.6, 4.1–4.6, 5.1–5.6, 6.1–6.3_
+  - [ ]* 24.8 Write end-to-end test for the stale ticket path: ticket created → no response → becomes stale → notification sent → resolved
+    - _Requirements: 7.2, 7.3, 7.6_
+  - [ ]* 24.9 Write end-to-end test for the spike detection path: normal volume baseline → feature launch recorded → spike detected → dashboard data reflects spike and launch marker
+    - _Requirements: 10.3, 10.4, 11.1–11.3_
+
+- [ ] 25. Final checkpoint — Ensure all tests pass
+  - Ensure all tests pass, ask the user if questions arise.
+
+## Notes
+
+- Tasks marked with `*` are optional and can be skipped for a faster MVP
+- All 42 correctness properties from the design document are covered by property-based test sub-tasks (Properties 1–42)
+- Each task references specific requirements for full traceability
+- Property tests use `fast-check` with a minimum of 100 iterations per property
+- Integration tests use Docker Compose to spin up PostgreSQL, Redis, and RabbitMQ
+- The design's pure-function approach for `SentimentAnalyzer`, `UrgencyDetector`, `TriageEngine`, `TopicExtractor`, and `BugExtractor` makes property testing straightforward — no mocking required for those components
+- SLA durations (P1: 1h, P2: 4h, P3: 8h, P4: 24h) should be configurable via environment variables
